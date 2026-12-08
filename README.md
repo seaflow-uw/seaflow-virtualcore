@@ -1,11 +1,20 @@
-# Calibration of the Virtual Core to determine cell abundances
-SeaFlow is an underway flow cytometer developed for continuous real-time observations of natural assemblages of small phytoplankton cells, including <i>Prochlorococcus</i>. Unlike other flow cytometers, SeaFlow does not use sheath fluid. Instead, a virtual core is used to determine the position of a particle in the stream of seawater ([Swalwell et al. 2011](https://doi.org/10.4319/lom.2011.9.466)). To determine cell abundances of different populations, the volume of the virtual core is first calculated by multiplying the volume of the detectable region (cross-sectional area within the stream where particles are detected by the laser) by the ratio of particles in the virtual core to total detectable particles. We evaluated the performance of the instrument on multiple cruises. Samples were collected for analysis by a BD Influx cell sorter and compared with samples analyzed with SeaFlow. Results are shown below.
+# Calibration of the SeaFlow virtual core and cell abundance
 
-![alt text](2.cruise_calibration/SeaFlowInflux-correlation-v2.png "Comparison of cell count for Prochlorococcus, Synechococcus and picoeukaryotes obtained by SeaFlow and Influx flow cytometer")
+SeaFlow is an underway flow cytometer for continuous, real-time observations of small phytoplankton, including *Prochlorococcus*. Unlike other flow cytometers, SeaFlow does not use sheath fluid. Instead, a **virtual core** defines the part of the sample stream where particles are in focus ([Swalwell et al. 2011](https://doi.org/10.4319/lom.2011.9.466)). Optimally positioned particles (OPP) are selected from all detected particles (EVT) by the ratio of their two forward-scatter detectors (D1, D2), and the virtual-core volume is the analysed volume times the OPP/EVT ratio. Cell abundance is the number of cells of a population divided by that volume.
 
-Comparison of cell counts. a) Abundance of <i>Prochlorococcus</i>, <i>Synechococcus</i> and picoeukaryotes obtained with SeaFlow were compared with those obtained with a BD Influx flow cytometer. Note that samples analyzed with the Influx were not taken directly from the SeaFlow outflow and were fixed with 0.01\% glutaraldehyde, stored in liquid nitrogen, and analyzed with the Influx no later than 6 months after collection. Model I linear regression (red line), Pearson’s coefficient of correlation (r), number of observations (n), dash line representing the 1:1 slope are shown. b) Fold difference in abundance estimates between the the Influx and SeaFlow instruments.
+This repository documents how each step is calibrated.
 
+| Folder | What it does |
+|---|---|
+| [`1.OPP_calibration`](1.OPP_calibration) | Bead experiments that set the OPP filter (D1/D2 position of optimally positioned beads) for each instrument (130, 740, 751, 989), checked against bead counts on a BD Influx. |
+| [`2.Abundance_calibration`](2.Abundance_calibration) | Field calibration of abundance against Influx samples from SeaFlow cruises: time-varying bead location for OPP filtering (7-h smoothing) and an abundance correction that needs no Influx sample from the cruise. **Correction factors for every cruise: [`2.Abundance_calibration/output/abundance-calibration.csv`](2.Abundance_calibration/output/abundance-calibration.csv).** |
+| [`flow_rate_calibration`](flow_rate_calibration) | Flow rate vs stream pressure, used to compute the analysed volume. Measured on 740; the other instruments (751, 130, 989) share the same pressure sensor and are assumed to have the same response. |
+| `detectable_region.csv` | Ratio of the detectable region to the full stream, from bead suspensions counted by Influx and SeaFlow. |
 
-![alt text](2.cruise_calibration/SeaFlowInflux-CRUISEcomparison.png "Comparison of cell count for Prochlorococcus, Synechococcus and picoeukaryotes for each cruise obtained by SeaFlow and Influx flow cytometer")
+![SeaFlow vs Influx abundance, old and new calibration](2.Abundance_calibration/figures/oldnew-fig-1.png)
+
+SeaFlow vs Influx abundance for *Prochlorococcus*, *Synechococcus* and picoeukaryotes on 19 cruises. Left: fixed bead location with the old per-cruise Influx factors. Right: time-varying bead location with the Influx-free correction. Details in [`2.Abundance_calibration`](2.Abundance_calibration).
+
+Raw data (EVT files of the bead experiments, the full SeaFlow stat table) are not in the repository. Scripts expect them in a git-ignored `seaflow-virtualcore-data/` folder at the root.
 
 ***François Ribalet, Annette Hynes, Jarred Swalwell, Michael Carlson, Sophie Clayton, Gwenn Hennon, Rhonda Morales, Camille Poirier, Eric Shimabukuro and Alexandra Worden contributed to this project***

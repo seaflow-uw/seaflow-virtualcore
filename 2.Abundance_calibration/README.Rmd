@@ -1,0 +1,259 @@
+---
+title: "Calibration of SeaFlow cell abundance"
+output:
+  github_document:
+    html_preview: false
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, dpi = 150, fig.path = "figures/", fig.width = 10,
+                      dev = if (requireNamespace("ragg", quietly = TRUE)) "ragg_png" else "png")
+source("R/config.R")
+suppressPackageStartupMessages({ library(ggplot2); library(knitr) })
+f   <- function(x, d = 2) formatC(x, format = "f", digits = d)
+pct <- function(x, d = 0) paste0(formatC(100 * x, format = "f", digits = d), "%")
+theme_set(theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank(), legend.position = "bottom",
+        plot.background = element_rect(fill = "#fcfcfb", colour = NA), strip.text = element_text(face = "bold")))
+BL <- readRDS(file.path(OUT, "bead_location.rds"))
+IF <- readRDS(file.path(OUT, "influx_free.rds"))
+HL <- readRDS(file.path(OUT, "hot_laser.rds"))
+lt <- IF$loco_tab
+lt_get <- function(m, p, col = "mean_abs") lt[model == m & pop == p][[col]]
+REC <- IF$rec
+mu_all <- fread(file.path(DERIVED, "matchups.csv"))
+n_inf  <- uniqueN(IF$d$sample_id); n_cr <- uniqueN(IF$d$cruise)
+```
+
+SeaFlow abundance is the number of cells of a population divided by the volume of the virtual core, which is estimated from the OPP/EVT ratio. This folder documents how that abundance is calibrated, in two steps:
+
+1. **Time-varying bead location for OPP filtering.** The OPP filter parameters (see [`1.OPP_calibration`](../1.OPP_calibration)) are set from the position of the 1 µm beads. Their location is estimated hourly and smoothed over 7 h (`smoothed_7h`) instead of being fixed for the whole cruise (`orig`).
+2. **A correction that needs no Influx sample from the cruise.** One rule, fitted once on all cruises with Influx samples, corrects every cruise from SeaFlow data alone. It replaces the old per-cruise Influx factors (`popcycle/inst/abundance/abundance-calibration.csv`).
+
+The result for every cruise is in [`output/abundance-calibration.csv`](output/abundance-calibration.csv).
+
+# Data
+
+* **SeaFlow**: the stat table of the 2026-12-04 filtering (one row per 3-min file × population × bead strategy), reduced by `R/01_extract.R` to the tables in `data/derived/`.
+* **Influx**: `data/influx-cruise.parquet`, the BD Influx samples collected on SeaFlow cruises. Only samples at ≤ `r MAX_DEPTH` m and ≤ `r MAX_DIST_KM` km from the ship track are used, because SeaFlow samples the ~5 m underway intake. Each sample is compared with all SeaFlow files within ±`r W_MIN` min (at least `r MIN_FILES`): `r n_inf` samples from `r n_cr` cruises on four instruments (130, 740, 751, 989).
+* **HOT**: `data/HOT_raw.csv`, the HOT program's Influx counts at Station ALOHA (one surface sample per cruise). They are used only for the HOT cruises of 2017–2021 (see below).
+* `data/abundance-calibration-popcycle-old.csv`: the old per-cruise factors, used only for comparison.
+
+The comparison metric is log10(SeaFlow / Influx). SeaFlow abundance is the cell count divided by the analysed volume times the **cruise-median** OPP/EVT ratio, for all three populations (OPP filtering quantile 2.5). How the virtual core changes from file to file is carried by the exponent *b* of the correction below (*b* = 1 would be the per-file OPP/EVT ratio).
+
+# 1. Time-varying bead location (`smoothed_7h`)
+
+```{r bead-fig, fig.height = 4.2}
+r <- rbind(BL$ra[, what := "Abundance"], BL$rd[, what := "Diameter"])
+r[, popl := factor(POP_LAB[pop], POP_LAB)]
+s <- copy(BL$summary)[, `:=`(popl = factor(POP_LAB[pop], POP_LAB), what = fifelse(what == "abundance", "Abundance", "Diameter"))]
+ggplot(r, aes(r, popl)) +
+  geom_vline(xintercept = 1, colour = "grey50", linetype = 2) +
+  geom_point(aes(colour = popl), position = position_jitter(height = 0.12, seed = 1), alpha = 0.55, size = 2) +
+  geom_errorbarh(data = s, aes(x = ratio, xmin = lo, xmax = hi), height = 0.25, colour = "grey15", linewidth = 0.7) +
+  geom_point(data = s, aes(x = ratio), shape = 23, fill = "white", colour = "grey15", size = 3.2, stroke = 0.9) +
+  facet_wrap(~ what) + scale_x_log10(breaks = c(0.5, 0.7, 1, 1.4, 2)) +
+  scale_colour_manual(values = POP_COL, guide = "none") +
+  labs(x = "Within-cruise scatter, time-varying ÷ fixed bead location (log scale; < 1 = better)", y = NULL,
+       caption = "Dots: one cruise each (HOT cruises pooled). Diamonds: geometric mean over cruises with 95 % bootstrap interval.")
+```
+
+The within-cruise scatter is the spread of log10(SeaFlow / Influx) along a cruise, after removing the cruise's median offset. It measures how well SeaFlow follows Influx, independently of the offset that the correction of Section 2 removes. Both strategies are scored on the same `r BL$n_samples` Influx samples.
+
+```{r bead-tab}
+s2 <- s[, .(Metric = what, Population = popl, Cruises = n_cruises,
+            `Scatter ratio` = f(ratio), `95 % interval` = paste0(f(lo), "–", f(hi)), `Cruises improved` = pct(better))]
+p2 <- BL$paired[, .(Metric = fifelse(what == "abundance", "Abundance", "Diameter"), Population = factor(POP_LAB[pop], POP_LAB),
+                    `Paired test p` = formatC(p, format = "g", digits = 2))]
+kable(merge(s2, p2, by = c("Metric", "Population"))[order(Metric, Population)],
+      caption = "Time-varying vs fixed bead location. Paired test: Wilcoxon on the per-sample deviation from the cruise median.")
+```
+
+* **Diameter improves for *Prochlorococcus* and *Synechococcus*.** Within-cruise diameter scatter is `r pct(1 - s[what == "Diameter" & pop == "prochloro"]$ratio)` and `r pct(1 - s[what == "Diameter" & pop == "synecho"]$ratio)` lower (paired tests p < 10⁻⁷). Picoeukaryote diameter does not improve.
+* **Abundance changes little for *Prochlorococcus* and *Synechococcus*** (`r pct(1 - s[what == "Abundance" & pop == "prochloro"]$ratio)` and `r pct(1 - s[what == "Abundance" & pop == "synecho"]$ratio)` less scatter; the *Synechococcus* gain is small but consistent across samples). Picoeukaryote abundance improves on average (`r pct(1 - s[what == "Abundance" & pop == "picoeuk"]$ratio)` less scatter), but not consistently across cruises.
+* **The bead location itself is more stable.** The relative spread of the bead apparent diameter within a cruise falls from `r pct(median(BL$beads$fixed, na.rm = TRUE), 1)` to `r pct(median(BL$beads$time_varying, na.rm = TRUE), 1)` (median over cruises).
+* **Coverage.** Hourly bead locations need enough beads in each hour. The median cruise keeps `r pct(median(BL$coverage$coverage))` of its files, but a few short cruises lose many: `r paste(BL$coverage[order(coverage)][1:3, sprintf("%s %s", cruise, pct(pmin(coverage, 1)))], collapse = ", ")`. For hours with too few beads, fall back to a longer window or to the cruise bead location.
+
+# 2. Abundance correction without Influx
+
+## The old method
+
+Until now, abundance was calibrated cruise by cruise: one Influx-derived factor per cruise, for *Prochlorococcus* on every instrument and for picoeukaryotes on three 130 cruises. Most factors rested on a few Influx samples, often taken at the same station. Cruises without Influx borrowed a neighbour's factor, and *Synechococcus* was never corrected.
+
+## The rule
+
+$$\text{abundance}^{*} = \frac{\text{abundance}_{\text{SeaFlow}}}{10^{\,B_{pop}} \; \left(\text{OPP/EVT}_{file} \,/\, \text{OPP/EVT}_{cruise}\right)^{\,b_{pop}}}$$
+
+* **Within the cruise**: SeaFlow/Influx rises with the file's OPP/EVT ratio relative to the cruise median, with exponent *b*. It is fitted per population on instruments 130 and 740; the other instruments have too few cruises, so *b* = 0 for them.
+* **Cruise level**: the cruise offset *B* is predicted from the **cruise-median OPP/EVT ratio** for *Prochlorococcus* and picoeukaryotes, and is a constant for *Synechococcus*. It is fitted once, one vote per cruise, on the `r length(unique(IF$cruise_offsets[n >= IF$min_n]$cruise))` cruises with ≥ `r IF$min_n` Influx samples. The cruise OPP/EVT is clamped to the fitted range (10^`r f(IF$oe_rng[1])` – 10^`r f(IF$oe_rng[2])`).
+* **HOT 2017–2021**: an extra *Prochlorococcus* term for the failing laser (below).
+
+```{r coef-tab}
+ck <- IF$coefs[, .(Population = POP_LAB[pop], Model = form, a = f(a, 3), c = f(c, 3),
+                   `SE(c)` = ifelse(is.na(c_se), "", f(c_se, 3)))]
+ck <- merge(ck, IF$unc[, .(Population = POP_LAB[pop], `Held-out RMS error (log10)` = f(rms, 3))], by = "Population")
+kable(ck, caption = "Cruise offset B (log10 SeaFlow/Influx). The correction factor is 10^-B.")
+bb <- IF$b[, .(grp, b)][, c("pop", "Instrument") := tstrsplit(grp, " ")]
+bb <- dcast(bb, Instrument ~ pop, value.var = "b")[, c("Instrument", POPS), with = FALSE]
+setnames(bb, c("Instrument", POP_LAB)); kable(bb, digits = 2, caption = "Within-cruise OPP/EVT exponent b.")
+```
+
+```{r oe-fig, fig.height = 4.3}
+co <- copy(IF$cruise_offsets)[n >= IF$min_n]
+xs <- seq(IF$oe_rng[1], IF$oe_rng[2], length.out = 50)
+ln <- rbindlist(lapply(POPS, function(p) data.table(pop = p, l_oe_c = xs, B = IF$coefs[pop == p]$a + IF$coefs[pop == p]$c * xs)))
+for (z in list(co, ln)) z[, popl := factor(POP_LAB[pop], POP_LAB)]
+ggplot(co, aes(l_oe_c, 10^B)) +
+  geom_hline(yintercept = 1, colour = "grey60", linetype = 2) +
+  geom_line(data = ln, colour = "grey15", linewidth = 0.8) +
+  geom_point(aes(colour = serial, size = n), alpha = 0.85) +
+  facet_wrap(~ popl) + scale_y_log10(breaks = c(0.25, 0.5, 1, 2, 4)) +
+  scale_colour_manual(values = SER_COL, name = "Instrument") + scale_size_area(max_size = 6, name = "Influx samples") +
+  labs(x = "log10 cruise-median OPP/EVT ratio", y = "Cruise SeaFlow / Influx (log scale)",
+       caption = "One point per cruise (after the within-cruise exponent). Line: the rule.")
+```
+
+The lower a cruise's OPP/EVT ratio, the more SeaFlow under-counts *Prochlorococcus* and over-counts picoeukaryotes, on every instrument. The cruise OPP/EVT ratio appears to measure how strongly the virtual core depends on cell size: small cells are under-counted and large cells over-counted, most on instrument 130, which has the lowest OPP/EVT. Because the rule uses the OPP/EVT ratio rather than the instrument, it also works on instruments with only one or two Influx cruises, and on a new instrument.
+
+## Validation: leave one cruise out
+
+Each cruise was predicted from the rule fitted without it, and its offset error was measured against its own Influx samples.
+
+```{r loco-tab}
+l2 <- dcast(lt, model ~ pop, value.var = c("mean_abs", "within_25pct"))
+l2 <- l2[match(c("No correction", "Old fallback: nearest cruise", "Population x instrument factor", REC), model)]
+out <- l2[, .(`Cruise-level correction` = model,
+              `Pro` = f(mean_abs_prochloro), `Syn` = f(mean_abs_synecho), `Euk` = f(mean_abs_picoeuk),
+              `Pro ` = pct(within_25pct_prochloro), `Syn ` = pct(within_25pct_synecho), `Euk ` = pct(within_25pct_picoeuk))]
+kable(out, caption = sprintf("Held-out cruises (%d–%d per population): mean |offset error| (log10), then share of cruises within ±25 %% of Influx.",
+                             min(lt$n_cruises), max(lt$n_cruises)))
+```
+
+```{r k-fig, fig.height = 4}
+kt <- melt(IF$kcal_tab, id.vars = c("pop", "k", "n_cruises"), variable.name = "how", value.name = "err")
+kt[, how := factor(how, c("random", "block"), c("k samples spread over the cruise", "k consecutive samples (one station)"))]
+hl <- rbind(lt[model == REC, .(pop, err = mean_abs, what = "Influx-free rule (held-out cruise)")],
+            lt[model == "Old fallback: nearest cruise", .(pop, err = mean_abs, what = "Old fallback: nearest cruise")])
+for (z in list(kt, hl)) z[, popl := factor(POP_LAB[pop], POP_LAB)]
+ggplot(kt, aes(k, err)) +
+  geom_hline(data = hl, aes(yintercept = err, linetype = what), colour = "grey25", linewidth = 0.6) +
+  geom_line(aes(colour = how), linewidth = 0.8) + geom_point(aes(colour = how), size = 2.2) +
+  facet_wrap(~ popl) + scale_x_log10(breaks = c(1, 2, 3, 5, 10, 20)) +
+  scale_colour_manual(values = c("#2a78d6", "#eb6834"), name = NULL) + scale_linetype_manual(values = c(3, 1), name = NULL) +
+  guides(colour = guide_legend(nrow = 2), linetype = guide_legend(nrow = 2)) +
+  labs(x = "Influx samples used to calibrate the cruise (k)", y = "Mean |cruise offset error| (log10)",
+       caption = "Per-cruise calibration from k samples, error measured on the cruise's other samples (cruises with ≥ 25 samples).")
+```
+
+* The rule brings `r pct(lt_get(REC, "prochloro", "within_25pct"))` (*Prochlorococcus*), `r pct(lt_get(REC, "synecho", "within_25pct"))` (*Synechococcus*) and `r pct(lt_get(REC, "picoeuk", "within_25pct"))` (picoeukaryotes) of held-out cruises within ±25 % of Influx. Without correction almost none are.
+* It beats the old fallback of borrowing the nearest cruise's offset, and a per-instrument factor for picoeukaryotes.
+* Calibrating a cruise from **one Influx sample** is no better than the rule (worse for *Prochlorococcus*). Samples taken together at one station are worth little more: 10 consecutive samples are comparable to the rule (worse for *Prochlorococcus*, better for picoeukaryotes). A cruise needs 3–5 samples spread along it before its own calibration clearly beats the rule.
+* The mean errors include two cruises that no method gets right: KiloMoana_1 (high for every population, which points to the Influx side) and KM2206_740 picoeukaryotes (a gating issue).
+
+## HOT cruises 2017–2021: failing laser
+
+```{r hot-fig, fig.height = 4}
+pts <- rbind(HL$w[usable == TRUE, .(cruise, D, src = "HOT_raw (Station ALOHA)")],
+             HL$wi[!is.na(D), .(cruise, D, src = "Influx on the cruise")])
+pts <- merge(pts, HL$hot_all[, .(cruise, date)], by = "cruise")
+oth <- HL$other740[!is.na(D), .(cruise, date, D, src = "Other 740 cruises (Influx)")]
+allp <- rbind(pts, oth)[, src := factor(src, c("HOT_raw (Station ALOHA)", "Influx on the cruise", "Other 740 cruises (Influx)"))]
+est <- HL$hot_all[, .(cruise, date, D, used = fifelse(how == "per cruise", "Used: per cruise", "Used: HOT median (no usable match)"))]
+ggplot(allp, aes(date, 10^D)) +
+  geom_hline(yintercept = 1, colour = "grey60", linetype = 2) +
+  geom_hline(yintercept = 10^HL$D_hot, colour = "grey35", linetype = 3) +
+  geom_point(data = est, aes(shape = used), colour = "grey15", size = 3.2, stroke = 0.7) +
+  geom_point(aes(colour = src), size = 2.1) +
+  scale_y_log10(breaks = c(0.1, 0.2, 0.3, 0.5, 1, 2), labels = c("×0.1", "×0.2", "×0.3", "×0.5", "×1", "×2")) +
+  scale_colour_manual(values = c("#2a78d6", "#eb6834", "#1baf7a"), name = NULL) + scale_shape_manual(values = c(1, 4), name = NULL) +
+  guides(colour = guide_legend(nrow = 2), shape = guide_legend(nrow = 2)) +
+  labs(x = NULL, y = "Pro SeaFlow / Influx,\nrelative to Syn and Euk",
+       caption = sprintf("Dotted line: HOT median (×%.2f).", 10^HL$D_hot))
+```
+
+The laser of instrument 740 was failing during the HOT cruises of 2017–2021, which went unnoticed at the time. Cells were measured dimmer, so part of the dim surface *Prochlorococcus* at Station ALOHA fell below detection. *Synechococcus* and picoeukaryotes are bright enough to be unaffected. No SeaFlow-only measure (bead or cell fluorescence, OPP/EVT) tracks this, so these cruises are calibrated against the HOT program's Influx record:
+
+1. SeaFlow at ALOHA (< `r R_ALOHA` km) during the HOT_raw station window, corrected by the rule, is compared with HOT_raw.
+2. *Synechococcus* and picoeukaryotes serve as an internal standard. The **laser deficit** *D* is the *Prochlorococcus* residual minus their mean residual, which removes what the three populations share (the single sample, the volume, the station).
+3. *Prochlorococcus* on a HOT cruise: B = B~rule~ + *D*. *Synechococcus* and picoeukaryotes keep the rule.
+
+* **HOT_raw and on-cruise Influx agree**: `r paste(sprintf("%s %.2f vs %.2f", HL$agree$cruise, HL$agree$D_hotraw, HL$agree$D_influx), collapse = "; ")`.
+* The deficit averages ×`r f(10^HL$D_hot)` (a correction of ×`r f(10^-HL$D_hot, 1)`). It varies between cruises (worst from late 2018 to 2019) but not smoothly in time. Each cruise therefore uses its own estimate, lightly shrunk toward the HOT median (error ≈ `r f(HL$loo$expected_per_cruise)` log10, vs ≈ `r f(HL$loo$expected_one_factor)` for one HOT-wide factor).
+* HOT cruises without a usable match (`r paste(HL$hot_all[how != "per cruise"]$cruise, collapse = ", ")`) get the HOT median.
+* Other 740 cruises in the same years, such as KM1906 in 2019, show no deficit: their *Prochlorococcus* are brighter than at ALOHA.
+
+## Result: SeaFlow vs Influx
+
+```{r oldnew-fig, fig.height = 6}
+old <- fread(file.path(DATA, "abundance-calibration-popcycle-old.csv"))[, .(cruise, pop, a)]
+mo <- merge(mu_all[fp_set == FP_OLD & n_files >= MIN_FILES], old, by = c("cruise", "pop"), all.x = TRUE)[is.na(a), a := 1]
+o  <- mo[, .(sample_id, pop, cruise, influx = inf_abund, seaflow = sf_abund * a)]
+fin <- fread(file.path(OUT, "abundance-calibration.csv"))[, .(cruise, pop, B)]
+bx  <- IF$b[, .(pop = sub(" .*", "", grp), serial = sub(".* ", "", grp), b)]
+nw <- merge(merge(IF$d, fin, by = c("cruise", "pop")), bx, by = c("pop", "serial"), all.x = TRUE)[is.na(b), b := 0]
+nw <- nw[, .(sample_id, pop, cruise, influx = inf_abund, seaflow = sf_abund / 10^B / 10^(b * l_oer))]
+key <- fintersect(o[, .(sample_id, pop)], nw[, .(sample_id, pop)])
+z <- rbind(o[key, on = .(sample_id, pop)][, method := "Old: fixed beads + per-cruise Influx factors"],
+           nw[key, on = .(sample_id, pop)][, method := "New: smoothed_7h + Influx-free rule"])[seaflow > 0 & influx > 0]
+z[, `:=`(method = factor(method, unique(method)), popl = factor(POP_LAB[pop], POP_LAB), lr = log10(seaflow / influx))]
+st <- z[, .(bias = 10^median(lr), err = median(abs(lr)), w25 = mean(abs(lr) <= log10(1.25))), by = .(method, popl)][order(method, popl)]
+lab <- st[, .(txt = paste(sprintf("%s: ×%.2f, |err| %.2f, %.0f%% within ±25%%", popl, bias, err, 100 * w25), collapse = "\n")), by = method]
+rng <- range(c(z$seaflow, z$influx))
+ggplot(z, aes(influx, seaflow, colour = popl)) +
+  geom_abline(slope = 1, intercept = 0, colour = "grey40") +
+  geom_abline(slope = 1, intercept = log10(c(1.25, 1 / 1.25)), colour = "grey60", linetype = 2) +
+  geom_point(alpha = 0.45, size = 1.3, stroke = 0) +
+  geom_text(data = lab, aes(x = rng[1], y = rng[2], label = txt), inherit.aes = FALSE, hjust = 0, vjust = 1,
+            size = 3.1, lineheight = 1.05, colour = "grey15") +
+  facet_wrap(~ method) + coord_equal() +
+  scale_x_log10(limits = rng, labels = scales::label_number(drop0trailing = TRUE)) +
+  scale_y_log10(limits = rng, labels = scales::label_number(drop0trailing = TRUE)) +
+  scale_colour_manual(values = POP_COL, name = NULL) +
+  guides(colour = guide_legend(override.aes = list(alpha = 1, size = 3))) +
+  labs(x = "Influx abundance (cells µL⁻¹)", y = "SeaFlow abundance (cells µL⁻¹)",
+       caption = sprintf("%d Influx samples, %d cruises. Solid: 1:1; dashed: ±25 %%. Statistics: median over samples.",
+                         uniqueN(z$sample_id), uniqueN(z$cruise)))
+```
+
+Same Influx samples in both panels. The old method left *Synechococcus* and picoeukaryotes ×`r f(st[grepl("Old", method) & popl == "Synechococcus"]$bias, 1)` and ×`r f(st[grepl("Old", method) & popl == "Picoeukaryotes"]$bias, 1)` too high; with the new method all three populations are within `r pct(max(abs(st[grepl("New", method)]$bias - 1)))` of Influx (median over samples). This comparison is in-sample for both methods; the leave-one-cruise-out results above are the fair test. The low picoeukaryotes in the right panel are KM2206_740 (gating). The *Prochlorococcus* points far above the line at very low Influx counts lie north of the *Prochlorococcus* front on coastal cruises, where SeaFlow reports a floor of dim particles; this is a gating issue, not a calibration one.
+
+# Applying the correction
+
+[`output/abundance-calibration.csv`](output/abundance-calibration.csv) has one row per cruise × population:
+
+| Column | Meaning |
+|---|---|
+| `inst` | SeaFlow serial |
+| `log10_oe_cruise` | log10 of the cruise-median OPP/EVT ratio (`smoothed_7h`) |
+| `B_model` | cruise offset from the rule (log10 SeaFlow/Influx) |
+| `hot_laser_D` | HOT 2017–2021 *Prochlorococcus* laser deficit (0 otherwise) |
+| `B`, `a` | total offset, and the factor `a = 10^-B` |
+| `oe_outside_fitted_range` | cruise OPP/EVT outside the fitted range (clamped; treat as uncertain) |
+| `n_influx_matchups` | Influx samples on the cruise (information only; not used) |
+
+Exponents *b* are in [`output/opp-evt-exponent.csv`](output/opp-evt-exponent.csv). For each 3-min file and population:
+
+```r
+abundance <- n_count / (volume * opp_evt_cruise_median)   # cells/µL, cruise-median virtual core
+abundance_corrected <- abundance * a / (opp_evt_ratio / opp_evt_cruise_median)^b
+```
+
+Cruises not in the table use the rule itself, from their own cruise-median OPP/EVT ratio: [`output/abundance-calibration-model.csv`](output/abundance-calibration-model.csv) gives `B = intercept + slope * log10(OPP/EVT)`, with log10(OPP/EVT) clamped to [`log10_oe_min`, `log10_oe_max`], and the held-out error `rms_log10`. HOT cruises of the laser period that are not in the table (for example HOT300, HOT301, HOT308 and HOT310, which were not in the 2026-12-04 filtering) add the HOT median deficit to *Prochlorococcus* ([`output/hot-laser.csv`](output/hot-laser.csv)).
+
+The factors are for OPP filtering with the `smoothed_7h` bead location and quantile 2.5. [popcycle](https://github.com/seaflow-uw/popcycle) applies them in `stat_calibration()` (stat table) and `add_abundance()` (gridded data), with the same files in `inst/abundance/`.
+
+The held-out RMS errors in the coefficient table give the calibration uncertainty (log10) for a cruise without Influx. **Refit the rule, not individual cruise factors**, whenever the filtering changes or new Influx samples become available: rerun the scripts below.
+
+# Reproducing
+
+From this folder:
+
+```bash
+Rscript R/01_extract.R        # needs the full stat table (SEAFLOW_STAT, see R/config.R)
+Rscript R/02_bead_location.R  # fixed vs time-varying bead location
+Rscript R/03_influx_free.R    # the Influx-free rule, validation
+Rscript R/04_hot_laser.R      # HOT laser term, output/abundance-calibration.csv, output/hot-laser.csv
+Rscript -e 'rmarkdown::render("README.Rmd")'
+```
+
+`01_extract.R` is the only step that needs the full SeaFlow stat table (300 MB, not in the repository). Its outputs in `data/derived/` are committed, so steps 2–4 and this README run from the repository alone.
